@@ -1,0 +1,353 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index cbf3710..7d18481 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,3 +12,6 @@ futures = "0.3.34"
+ image = "0.25.10"
+ crossbeam = "0.8.5"
+ directories = "6.0.0"
++eframe = "0.38.1"
++serde = { version = "1", features = ["derive"] }
++serde_json = "1"
+diff --git a/src/gdhacks.rs b/src/gdhacks.rs
+new file mode 100644
+index 0000000..e00e8e4
+--- /dev/null
++++ b/src/gdhacks.rs
+@@ -0,0 +1,226 @@
++//! Tweaks / cheats menu.
++//!
++//! macroquad owns the main thread, and macOS only allows windows on the main
++//! thread, so the menu runs in a separate process: the game launches itself
++//! again with `--tweaks`. The two talk over local UDP using JSON.
++
++use std::net::UdpSocket;
++use std::time::{Duration, Instant};
++
++use eframe::egui;
++use serde::{Deserialize, Serialize};
++
++pub const GAME_PORT: u16 = 47600; // game listens here (receives Tweaks)
++pub const MENU_PORT: u16 = 47601; // menu listens here (receives Telemetry)
++
++/// Things the menu controls.
++#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
++pub struct Tweaks {
++    pub god_mode: bool,
++    pub show_hitboxes: bool,
++    pub override_gravity: bool,
++    pub gravity: f32,
++    pub override_jump_force: bool,
++    pub jump_force: f32,
++    pub override_speed: bool,
++    pub movement_speed: f32,
++    pub override_tps: bool,
++    pub tps: f32,
++}
++
++impl Default for Tweaks {
++    fn default() -> Self {
++        Self {
++            god_mode: false,
++            show_hitboxes: false,
++            override_gravity: false, gravity: 0.8,
++            override_jump_force: false, jump_force: 13.0,
++            override_speed: false, movement_speed: 6.0,
++            override_tps: false, tps: 60.0,
++        }
++    }
++}
++
++/// Things the game reports back for display.
++#[derive(Clone, Default, Debug, Serialize, Deserialize)]
++pub struct Telemetry {
++    pub state: String,
++    pub world_offset: f32,
++    pub player_y: f32,
++    pub fps: i32,
++}
++
++/// Game side: owns the socket and the menu child process.
++pub struct GameLink {
++    socket: Option<UdpSocket>,
++    child: Option<std::process::Child>,
++    pub tweaks: Tweaks,
++    telemetry_timer: f32,
++}
++
++impl GameLink {
++    pub fn start() -> Self {
++        let socket = UdpSocket::bind(("127.0.0.1", GAME_PORT)).ok();
++        if let Some(s) = &socket {
++            let _ = s.set_nonblocking(true);
++        } else {
++            eprintln!("Tweaks: could not bind port {GAME_PORT}, menu disabled");
++        }
++
++        let child = if socket.is_some() {
++            std::env::current_exe().ok().and_then(|exe| {
++                std::process::Command::new(exe).arg("--tweaks").spawn().ok()
++            })
++        } else {
++            None
++        };
++
++        Self { socket, child, tweaks: Tweaks::default(), telemetry_timer: 0.0 }
++    }
++
++    /// Call once per frame. Reads new tweaks and periodically sends telemetry.
++    pub fn poll(&mut self, dt: f32, make_telemetry: impl FnOnce() -> Telemetry) {
++        let Some(socket) = &self.socket else { return };
++
++        let mut buf = [0u8; 2048];
++        for _ in 0..16 {
++            match socket.recv_from(&mut buf) {
++                Ok((n, _)) => {
++                    if let Ok(t) = serde_json::from_slice::<Tweaks>(&buf[..n]) {
++                        self.tweaks = t;
++                    }
++                }
++                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
++                Err(_) => continue, // e.g. "connection refused" when the menu is closed
++            }
++        }
++
++        self.telemetry_timer += dt;
++        if self.telemetry_timer >= 0.05 {
++            self.telemetry_timer = 0.0;
++            if let Ok(json) = serde_json::to_vec(&make_telemetry()) {
++                let _ = socket.send_to(&json, ("127.0.0.1", MENU_PORT));
++            }
++        }
++    }
++
++    /// Call when the game exits.
++    pub fn shutdown(&mut self) {
++        if let Some(child) = &mut self.child {
++            let _ = child.kill();
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Menu process
++// ---------------------------------------------------------------------------
++
++struct ModMenuApp {
++    socket: UdpSocket,
++    tweaks: Tweaks,
++    info: Telemetry,
++    started: Instant,
++    last_seen: Option<Instant>,
++}
++
++fn tweak_slider(ui: &mut egui::Ui, label: &str, on: &mut bool, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
++    ui.horizontal(|ui| {
++        ui.checkbox(on, label);
++        ui.add_enabled(*on, egui::Slider::new(value, range));
++    });
++}
++
++impl eframe::App for ModMenuApp {
++    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
++        let mut buf = [0u8; 2048];
++        while let Ok((n, _)) = self.socket.recv_from(&mut buf) {
++            if let Ok(t) = serde_json::from_slice::<Telemetry>(&buf[..n]) {
++                self.info = t;
++                self.last_seen = Some(Instant::now());
++            }
++        }
++
++        // Close automatically once the game is gone
++        let game_gone = match self.last_seen {
++            Some(seen) => seen.elapsed() > Duration::from_secs(3),
++            None => self.started.elapsed() > Duration::from_secs(20),
++        };
++        if game_gone {
++            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
++        }
++
++        let t = &mut self.tweaks;
++
++        ui.heading("Geometry Rays Tweaks");
++        ui.label(format!(
++            "State: {}  |  FPS: {}  |  X: {:.0}  |  Y: {:.0}",
++            self.info.state, self.info.fps, self.info.world_offset, self.info.player_y
++        ));
++        ui.separator();
++
++        egui::CollapsingHeader::new("Player").default_open(true).show(ui, |ui| {
++            ui.checkbox(&mut t.god_mode, "God mode (can't die)");
++        });
++
++        egui::CollapsingHeader::new("Physics").default_open(true).show(ui, |ui| {
++            tweak_slider(ui, "Gravity", &mut t.override_gravity, &mut t.gravity, -3.0..=3.0);
++            tweak_slider(ui, "Jump force", &mut t.override_jump_force, &mut t.jump_force, 0.0..=40.0);
++            tweak_slider(ui, "Move speed", &mut t.override_speed, &mut t.movement_speed, 0.0..=20.0);
++            tweak_slider(ui, "Game TPS", &mut t.override_tps, &mut t.tps, 1.0..=240.0);
++            if ui.button("Reset physics").clicked() {
++                let d = Tweaks::default();
++                t.override_gravity = false;
++                t.override_jump_force = false;
++                t.override_speed = false;
++                t.override_tps = false;
++                t.gravity = d.gravity;
++                t.jump_force = d.jump_force;
++                t.movement_speed = d.movement_speed;
++                t.tps = d.tps;
++            }
++        });
++
++        egui::CollapsingHeader::new("Debug").show(ui, |ui| {
++            ui.checkbox(&mut t.show_hitboxes, "Show hitboxes");
++        });
++
++        if let Ok(json) = serde_json::to_vec(&self.tweaks) {
++            let _ = self.socket.send_to(&json, ("127.0.0.1", GAME_PORT));
++        }
++        ui.ctx().request_repaint_after(Duration::from_millis(50));
++    }
++}
++
++/// Runs the menu window on the current (main) thread. Blocks until closed.
++pub fn run_menu() {
++    let socket = match UdpSocket::bind(("127.0.0.1", MENU_PORT)) {
++        Ok(s) => s,
++        Err(e) => {
++            eprintln!("Tweaks menu: could not bind port {MENU_PORT} (already open?): {e}");
++            return;
++        }
++    };
++    let _ = socket.set_nonblocking(true);
++
++    let options = eframe::NativeOptions {
++        viewport: egui::ViewportBuilder::default()
++            .with_title("Geometry Rays Tweaks")
++            .with_inner_size([420.0, 480.0]),
++        ..Default::default()
++    };
++
++    let _ = eframe::run_native(
++        "Geometry Rays Tweaks",
++        options,
++        Box::new(move |_cc| {
++            Ok(Box::new(ModMenuApp {
++                socket,
++                tweaks: Tweaks::default(),
++                info: Telemetry::default(),
++                started: Instant::now(),
++                last_seen: None,
++            }))
++        }),
++    );
++}
+diff --git a/src/main.rs b/src/main.rs
+index 6d8d9dc..f07e4e4 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -10,6 +10,7 @@ use gr_rodio::rodio_raw::OutputStream;
+ 
+ use gr_rodio::*;
+ 
++mod gdhacks;
+ mod funcs;
+ mod types;
+ use funcs::*;
+@@ -56,8 +57,18 @@ fn window_conf() -> Conf {
+     }
+ }
+ 
+-#[macroquad::main(window_conf)]
+-async fn main() {
++fn main() {
++    // The tweaks menu is this same executable launched with --tweaks
++    // (it has to be its own process because macOS needs windows on the main thread).
++    if std::env::args().any(|arg| arg == "--tweaks") {
++        gdhacks::run_menu();
++        return;
++    }
++
++    macroquad::Window::from_config(window_conf(), game_main());
++}
++
++async fn game_main() {
+     println!("Geometry Rays Hacks enabled!");
+ 
+     let app_data_dir = directories::ProjectDirs::from("com", "Geometry Rays", "Geometry Rays")
+@@ -1074,6 +1085,17 @@ async fn main() {
+         }
+     };
+ 
++    let mut menu_link = gdhacks::GameLink::start();
++    let mut last_show_hitboxes = false;
++
++    // Applies the menu's physics overrides (they win over portals and Lua mods)
++    let apply_tweaks = |t: &gdhacks::Tweaks| {
++        if t.override_gravity    { gravity.0.set(t.gravity); }
++        if t.override_jump_force { jump_force.0.set(t.jump_force); }
++        if t.override_speed      { movement_speed.0.set(t.movement_speed); }
++        if t.override_tps        { game_tps.0.set(t.tps); }
++    };
++
+     loop {
+         // F11 toggles fullscreen, the game stays letterboxed to 16:9 either way
+         if is_key_pressed(KeyCode::F11) {
+@@ -1093,6 +1115,20 @@ async fn main() {
+         let delta_time: f32 = get_frame_time();
+         let mut render_alpha: f32 = 1.0;
+ 
++        menu_link.poll(delta_time, || gdhacks::Telemetry {
++            state: format!("{:?}", game_state.0.get()),
++            world_offset,
++            player_y: player.y,
++            fps: get_fps(),
++        });
++        let tweaks = menu_link.tweaks;
++
++        if tweaks.show_hitboxes != last_show_hitboxes {
++            debug_mode = tweaks.show_hitboxes;
++            last_show_hitboxes = tweaks.show_hitboxes;
++        }
++        apply_tweaks(&tweaks);
++
+         let mouse_x = game_mouse_position().0 as i32;
+         let mouse_y = game_mouse_position().1 as i32;
+         let snapped_cam_x = cam_pos_x as i32;
+@@ -1259,6 +1295,7 @@ async fn main() {
+                             run_mod_loops();
+                             mod_tick_progress += 1.0;
+                         }
++                        apply_tweaks(&tweaks);
+                         mod_tick_progress -= time_scale;
+ 
+                         centered_player = Rect {
+@@ -1380,6 +1417,10 @@ async fn main() {
+                             jump_held
+                         );
+ 
++                        if tweaks.god_mode {
++                            kill_player = false;
++                        }
++
+                         let mut respawned: bool = false;
+                         if kill_player {
+                             player.y = game_height() / 1.15;
+@@ -3843,4 +3884,5 @@ async fn main() {
+     save_string.pop();
+ 
+     let _ = std::fs::write(&save_path, save_string);
++    menu_link.shutdown();
+ }
+diff --git a/src/types.rs b/src/types.rs
+index cef8aff..cd67122 100644
+--- a/src/types.rs
++++ b/src/types.rs
+@@ -5,7 +5,7 @@ use mlua::IntoLuaMulti;
+ 
+ use crate::impl_lua_fields;
+ 
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, Debug)]
+ pub enum GameState {
+     Menu,
+     LevelSelect,
