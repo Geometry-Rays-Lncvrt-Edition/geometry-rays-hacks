@@ -1,0 +1,289 @@
+diff --git a/src/gdhacks.rs b/src/gdhacks.rs
+index e00e8e4..17089da 100644
+--- a/src/gdhacks.rs
++++ b/src/gdhacks.rs
+@@ -16,27 +16,58 @@ pub const MENU_PORT: u16 = 47601; // menu listens here (receives Telemetry)
+ /// Things the menu controls.
+ #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+ pub struct Tweaks {
++    // Player
+     pub god_mode: bool,
+-    pub show_hitboxes: bool,
++    pub hold_jump: bool,
++    /// 0 = don't force, 1 = cube, 2 = ship, 3 = ball, 4 = wave
++    pub force_gamemode: u8,
++
++    // Physics overrides
+     pub override_gravity: bool,
+     pub gravity: f32,
+     pub override_jump_force: bool,
+     pub jump_force: f32,
+     pub override_speed: bool,
+     pub movement_speed: f32,
+-    pub override_tps: bool,
+-    pub tps: f32,
++    pub override_ship_power: bool,
++    pub ship_power: f32,
++    pub override_ship_fall: bool,
++    pub ship_falling_speed: f32,
++    pub override_wave_speed: bool,
++    pub wave_speed: f32,
++
++    /// Multiplier on the normal 60 TPS (1.0 = normal)
++    pub override_speedhack: bool,
++    pub speedhack: f32,
++
++    // Debug
++    pub show_hitboxes: bool,
++
++    // One-shot commands: the game runs one whenever its counter changes
++    pub respawn_counter: u32,
++    pub complete_levels_counter: u32,
++    pub stars_counter: u32,
++    pub stars_value: u32,
+ }
+ 
+ impl Default for Tweaks {
+     fn default() -> Self {
+         Self {
+             god_mode: false,
+-            show_hitboxes: false,
++            hold_jump: false,
++            force_gamemode: 0,
+             override_gravity: false, gravity: 0.8,
+             override_jump_force: false, jump_force: 13.0,
+             override_speed: false, movement_speed: 6.0,
+-            override_tps: false, tps: 60.0,
++            override_ship_power: false, ship_power: 0.7,
++            override_ship_fall: false, ship_falling_speed: 0.5,
++            override_wave_speed: false, wave_speed: 1.1,
++            override_speedhack: false, speedhack: 1.0,
++            show_hitboxes: false,
++            respawn_counter: 0,
++            complete_levels_counter: 0,
++            stars_counter: 0,
++            stars_value: 0,
+         }
+     }
+ }
+@@ -124,10 +155,27 @@ struct ModMenuApp {
+     last_seen: Option<Instant>,
+ }
+ 
+-fn tweak_slider(ui: &mut egui::Ui, label: &str, on: &mut bool, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
++/// Checkbox + slider + a number box. Click the number box to type an exact value
++/// (or drag it). The number box accepts values beyond the slider's range, up to `hard`.
++fn tweak_row(
++    ui: &mut egui::Ui,
++    label: &str,
++    on: &mut bool,
++    value: &mut f32,
++    slider: std::ops::RangeInclusive<f32>,
++    hard: std::ops::RangeInclusive<f32>,
++    drag_speed: f64,
++) {
+     ui.horizontal(|ui| {
+         ui.checkbox(on, label);
+-        ui.add_enabled(*on, egui::Slider::new(value, range));
++        ui.add_enabled_ui(*on, |ui| {
++            ui.add(
++                egui::Slider::new(value, slider)
++                    .show_value(false)
++                    .clamping(egui::SliderClamping::Never),
++            );
++            ui.add(egui::DragValue::new(value).speed(drag_speed).range(hard));
++        });
+     });
+ }
+ 
+@@ -159,30 +207,80 @@ impl eframe::App for ModMenuApp {
+         ));
+         ui.separator();
+ 
+-        egui::CollapsingHeader::new("Player").default_open(true).show(ui, |ui| {
+-            ui.checkbox(&mut t.god_mode, "God mode (can't die)");
+-        });
++        egui::ScrollArea::vertical().show(ui, |ui| {
++            egui::CollapsingHeader::new("Player").default_open(true).show(ui, |ui| {
++                ui.checkbox(&mut t.god_mode, "God mode (can't die)");
++                ui.checkbox(&mut t.hold_jump, "Auto jump (holds jump for you)");
+ 
+-        egui::CollapsingHeader::new("Physics").default_open(true).show(ui, |ui| {
+-            tweak_slider(ui, "Gravity", &mut t.override_gravity, &mut t.gravity, -3.0..=3.0);
+-            tweak_slider(ui, "Jump force", &mut t.override_jump_force, &mut t.jump_force, 0.0..=40.0);
+-            tweak_slider(ui, "Move speed", &mut t.override_speed, &mut t.movement_speed, 0.0..=20.0);
+-            tweak_slider(ui, "Game TPS", &mut t.override_tps, &mut t.tps, 1.0..=240.0);
+-            if ui.button("Reset physics").clicked() {
+-                let d = Tweaks::default();
+-                t.override_gravity = false;
+-                t.override_jump_force = false;
+-                t.override_speed = false;
+-                t.override_tps = false;
+-                t.gravity = d.gravity;
+-                t.jump_force = d.jump_force;
+-                t.movement_speed = d.movement_speed;
+-                t.tps = d.tps;
+-            }
+-        });
++                let names = ["None", "Cube", "Ship", "Ball", "Wave"];
++                egui::ComboBox::from_label("Force gamemode")
++                    .selected_text(names[(t.force_gamemode as usize).min(4)])
++                    .show_ui(ui, |ui| {
++                        for (i, name) in names.iter().enumerate() {
++                            ui.selectable_value(&mut t.force_gamemode, i as u8, *name);
++                        }
++                    });
++
++                if ui.button("Respawn / restart attempt").clicked() {
++                    t.respawn_counter = t.respawn_counter.wrapping_add(1);
++                }
++            });
++
++            egui::CollapsingHeader::new("Speedhack").default_open(true).show(ui, |ui| {
++                tweak_row(ui, "Speedhack (x)", &mut t.override_speedhack, &mut t.speedhack, 0.05..=4.0, 0.01..=10.0, 0.01);
++                ui.horizontal(|ui| {
++                    ui.label("Presets:");
++                    for (label, v) in [("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("4x", 4.0)] {
++                        if ui.button(label).clicked() {
++                            t.speedhack = v;
++                            t.override_speedhack = true;
++                        }
++                    }
++                });
++            });
++
++            egui::CollapsingHeader::new("Physics").default_open(true).show(ui, |ui| {
++                tweak_row(ui, "Gravity", &mut t.override_gravity, &mut t.gravity, -3.0..=3.0, -100.0..=100.0, 0.01);
++                tweak_row(ui, "Jump force", &mut t.override_jump_force, &mut t.jump_force, 0.0..=40.0, -200.0..=200.0, 0.1);
++                tweak_row(ui, "Move speed", &mut t.override_speed, &mut t.movement_speed, 0.0..=20.0, -100.0..=100.0, 0.1);
++                tweak_row(ui, "Ship power", &mut t.override_ship_power, &mut t.ship_power, 0.0..=3.0, -20.0..=20.0, 0.01);
++                tweak_row(ui, "Ship fall speed", &mut t.override_ship_fall, &mut t.ship_falling_speed, 0.0..=3.0, -20.0..=20.0, 0.01);
++                tweak_row(ui, "Wave speed", &mut t.override_wave_speed, &mut t.wave_speed, 0.0..=5.0, -20.0..=20.0, 0.01);
++
++                if ui.button("Reset all physics + speedhack").clicked() {
++                    let d = Tweaks::default();
++                    // keep the one-shot counters so a reset doesn't trigger commands
++                    *t = Tweaks {
++                        god_mode: t.god_mode,
++                        hold_jump: t.hold_jump,
++                        force_gamemode: t.force_gamemode,
++                        show_hitboxes: t.show_hitboxes,
++                        respawn_counter: t.respawn_counter,
++                        complete_levels_counter: t.complete_levels_counter,
++                        stars_counter: t.stars_counter,
++                        stars_value: t.stars_value,
++                        ..d
++                    };
++                }
++            });
++
++            egui::CollapsingHeader::new("Progress").default_open(true).show(ui, |ui| {
++                ui.horizontal(|ui| {
++                    ui.label("Stars:");
++                    ui.add(egui::DragValue::new(&mut t.stars_value).speed(1.0).range(0..=1_000_000));
++                    if ui.button("Set stars").clicked() {
++                        t.stars_counter = t.stars_counter.wrapping_add(1);
++                    }
++                });
++                if ui.button("Mark all main levels complete").clicked() {
++                    t.complete_levels_counter = t.complete_levels_counter.wrapping_add(1);
++                }
++                ui.small("(progress is saved when you close the game)");
++            });
+ 
+-        egui::CollapsingHeader::new("Debug").show(ui, |ui| {
+-            ui.checkbox(&mut t.show_hitboxes, "Show hitboxes");
++            egui::CollapsingHeader::new("Debug").show(ui, |ui| {
++                ui.checkbox(&mut t.show_hitboxes, "Show hitboxes");
++            });
+         });
+ 
+         if let Ok(json) = serde_json::to_vec(&self.tweaks) {
+@@ -206,7 +304,7 @@ pub fn run_menu() {
+     let options = eframe::NativeOptions {
+         viewport: egui::ViewportBuilder::default()
+             .with_title("Geometry Rays Tweaks")
+-            .with_inner_size([420.0, 480.0]),
++            .with_inner_size([480.0, 640.0]),
+         ..Default::default()
+     };
+ 
+diff --git a/src/main.rs b/src/main.rs
+index f07e4e4..a690efe 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1093,8 +1093,15 @@ async fn game_main() {
+         if t.override_gravity    { gravity.0.set(t.gravity); }
+         if t.override_jump_force { jump_force.0.set(t.jump_force); }
+         if t.override_speed      { movement_speed.0.set(t.movement_speed); }
+-        if t.override_tps        { game_tps.0.set(t.tps); }
++        if t.override_ship_power { ship_power.0.set(t.ship_power); }
++        if t.override_ship_fall  { ship_falling_speed.0.set(t.ship_falling_speed); }
++        if t.override_wave_speed { vertical_wave_speed.0.set(t.wave_speed); }
++        // Speedhack is a multiplier on the normal 60 TPS
++        if t.override_speedhack  { game_tps.0.set(60.0 * t.speedhack); }
+     };
++    let mut last_respawn_counter: u32 = 0;
++    let mut last_complete_counter: u32 = 0;
++    let mut last_stars_counter: u32 = 0;
+ 
+     loop {
+         // F11 toggles fullscreen, the game stays letterboxed to 16:9 either way
+@@ -1129,6 +1136,22 @@ async fn game_main() {
+         }
+         apply_tweaks(&tweaks);
+ 
++        // One-shot commands from the menu (run whenever their counter changes)
++        if tweaks.stars_counter != last_stars_counter {
++            last_stars_counter = tweaks.stars_counter;
++            stars = tweaks.stars_value;
++        }
++        if tweaks.complete_levels_counter != last_complete_counter {
++            last_complete_counter = tweaks.complete_levels_counter;
++            for level in main_levels.iter_mut() {
++                level.completed = true;
++            }
++        }
++        if !matches!(game_state.0.get(), GameState::Playing) {
++            // Don't let a respawn click made outside a level fire when you enter one
++            last_respawn_counter = tweaks.respawn_counter;
++        }
++
+         let mouse_x = game_mouse_position().0 as i32;
+         let mouse_y = game_mouse_position().1 as i32;
+         let snapped_cam_x = cam_pos_x as i32;
+@@ -1287,7 +1310,8 @@ async fn game_main() {
+                         let jump_held: bool = jump_pressed
+                             || is_mouse_button_down(MouseButton::Left)
+                             || is_key_down(KeyCode::Space)
+-                            || is_key_down(KeyCode::Up);
++                            || is_key_down(KeyCode::Up)
++                            || tweaks.hold_jump;
+ 
+                         prev_snapshot = PlayerSnapshot::new(world_offset, player.y, player_cam_y, rotation, bg_offset);
+ 
+@@ -1296,6 +1320,13 @@ async fn game_main() {
+                             mod_tick_progress += 1.0;
+                         }
+                         apply_tweaks(&tweaks);
++                        match tweaks.force_gamemode {
++                            1 => current_gamemode = GameMode::Cube,
++                            2 => current_gamemode = GameMode::Ship,
++                            3 => current_gamemode = GameMode::Ball,
++                            4 => current_gamemode = GameMode::Wave,
++                            _ => {}
++                        }
+                         mod_tick_progress -= time_scale;
+ 
+                         centered_player = Rect {
+@@ -1420,6 +1451,10 @@ async fn game_main() {
+                         if tweaks.god_mode {
+                             kill_player = false;
+                         }
++                        if tweaks.respawn_counter != last_respawn_counter {
++                            last_respawn_counter = tweaks.respawn_counter;
++                            kill_player = true;
++                        }
+ 
+                         let mut respawned: bool = false;
+                         if kill_player {
