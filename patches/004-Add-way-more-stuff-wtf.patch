@@ -1,0 +1,1205 @@
+diff --git a/src/funcs.rs b/src/funcs.rs
+index 0949d27..b7be82c 100644
+--- a/src/funcs.rs
++++ b/src/funcs.rs
+@@ -120,13 +120,25 @@ pub fn game_camera() -> Camera2D {
+ 
+ pub const GAMEPLAY_ZOOM: f32 = 1.5;
+ 
++// Live gameplay zoom (the tweaks menu can change it). Stored as f32 bits.
++static GAMEPLAY_ZOOM_BITS: std::sync::atomic::AtomicU32 =
++    std::sync::atomic::AtomicU32::new(0x3FC00000); // 1.5f32
++
++pub fn set_gameplay_zoom(zoom: f32) {
++    GAMEPLAY_ZOOM_BITS.store(zoom.clamp(0.2, 6.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
++}
++
++fn current_gameplay_zoom() -> f32 {
++    f32::from_bits(GAMEPLAY_ZOOM_BITS.load(std::sync::atomic::Ordering::Relaxed))
++}
++
+ const GAMEPLAY_ANCHOR_X: f32 = 200.0;
+ 
+ pub fn gameplay_camera() -> Camera2D {
+     canvas_camera_zoomed(
+         game_canvas(),
+         screen_dpi_scale(),
+-        GAMEPLAY_ZOOM,
++        current_gameplay_zoom(),
+         vec2(GAMEPLAY_ANCHOR_X, GAME_DESIGN_HEIGHT / 1.15)
+     )
+ }
+diff --git a/src/game/playing/hitboxes.rs b/src/game/playing/hitboxes.rs
+index 1604a0f..9c7627f 100644
+--- a/src/game/playing/hitboxes.rs
++++ b/src/game/playing/hitboxes.rs
+@@ -5,6 +5,33 @@ use macroquad::prelude::*;
+ use crate::types::{GameMode, GameState, MainLevel, ObjectStruct};
+ use crate::funcs::*;
+ 
++/// Cheats that change which objects the player interacts with.
++#[derive(Clone, Copy, Default)]
++pub struct HitboxCheats {
++    /// Pass through blocks AND hazards (spikes, saws, kill orbs)
++    pub noclip: bool,
++    /// Ignore spikes, saws and kill orbs only (blocks still solid)
++    pub ignore_hazards: bool,
++    /// Ignore every portal (gamemode, gravity and speed portals)
++    pub ignore_portals: bool,
++    /// Ignore jump pads and jump orbs
++    pub ignore_pads_orbs: bool,
++}
++
++impl HitboxCheats {
++    fn skips(&self, id: u16) -> bool {
++        let is_hazard = matches!(id, 1 | 7 | 26);
++        let is_block = matches!(id, 2 | 10 | 11 | 12 | 13 | 14);
++        let is_portal = matches!(id, 5 | 6 | 8 | 9 | 24 | 25 | 17 | 18 | 19 | 20);
++        let is_pad_orb = matches!(id, 3 | 21 | 4 | 22);
++
++        (self.noclip && (is_hazard || is_block))
++            || (self.ignore_hazards && is_hazard)
++            || (self.ignore_portals && is_portal)
++            || (self.ignore_pads_orbs && is_pad_orb)
++    }
++}
++
+ pub fn hitbox_collision(
+     player: &mut Rect,
+     centered_player: Rect,
+@@ -39,7 +66,8 @@ pub fn hitbox_collision(
+     online_level_diff: u8,
+     online_level_rated: bool,
+     level_id: u16,
+-    jump_held: bool
++    jump_held: bool,
++    cheats: HitboxCheats
+ ) {
+     // `world_offset` has already advanced during this tick. Keep the previous
+     // value so narrow triggers are still detected when the player moves past
+@@ -65,7 +93,7 @@ pub fn hitbox_collision(
+     let landing_margin = incoming_velocity_y.abs() + 5.0;
+ 
+     for object in obj_grid {
+-        if object.no_touch != 0 {
++        if object.no_touch != 0 || cheats.skips(object.id) {
+             continue;
+         }
+         let obj_y = ((game_height() / 1.15 - 25.0) + (object.y as f32 - 500.0)) + 6.0;
+diff --git a/src/gdhacks.rs b/src/gdhacks.rs
+index 17089da..25572a6 100644
+--- a/src/gdhacks.rs
++++ b/src/gdhacks.rs
+@@ -10,19 +10,30 @@ use std::time::{Duration, Instant};
+ use eframe::egui;
+ use serde::{Deserialize, Serialize};
+ 
+-pub const GAME_PORT: u16 = 47600; // game listens here (receives Tweaks)
++pub const GAME_PORT: u16 = 47600; // game listens here (receives ToGame)
+ pub const MENU_PORT: u16 = 47601; // menu listens here (receives Telemetry)
++const PRESET_FILE: &str = "tweaks-preset.json";
++const BUF_SIZE: usize = 65_000;
+ 
+-/// Things the menu controls.
++/// Everything the menu controls. Sent to the game every frame.
+ #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+ pub struct Tweaks {
+-    // Player
++    // ---- Player ----
+     pub god_mode: bool,
++    pub infinite_jump: bool,
++    pub infinite_orbs: bool,
+     pub hold_jump: bool,
++    pub freeze: bool,
+     /// 0 = don't force, 1 = cube, 2 = ship, 3 = ball, 4 = wave
+     pub force_gamemode: u8,
+ 
+-    // Physics overrides
++    // ---- Hitbox cheats ----
++    pub noclip: bool,
++    pub ignore_hazards: bool,
++    pub ignore_portals: bool,
++    pub ignore_pads_orbs: bool,
++
++    // ---- Physics overrides ----
+     pub override_gravity: bool,
+     pub gravity: f32,
+     pub override_jump_force: bool,
+@@ -35,27 +46,68 @@ pub struct Tweaks {
+     pub ship_falling_speed: f32,
+     pub override_wave_speed: bool,
+     pub wave_speed: f32,
+-
+     /// Multiplier on the normal 60 TPS (1.0 = normal)
+     pub override_speedhack: bool,
+     pub speedhack: f32,
+ 
+-    // Debug
++    // ---- Visuals ----
+     pub show_hitboxes: bool,
+-
+-    // One-shot commands: the game runs one whenever its counter changes
++    pub show_overlay: bool,
++    pub always_trail: bool,
++    pub override_zoom: bool,
++    pub zoom: f32,
++    pub override_bg: bool,
++    pub bg_color: [f32; 3],
++    pub override_ground: bool,
++    pub ground_color: [f32; 3],
++    pub rainbow_bg: bool,
++    pub override_player_color: bool,
++    pub player_color: [f32; 3],
++    pub rainbow_player: bool,
++
++    // ---- Performance ----
++    pub override_fps: bool,
++    pub max_fps: f32,
++
++    // ---- Mods (bit i = mod i enabled) ----
++    pub mod_bits_set: bool,
++    pub mod_bits: u64,
++
++    // ---- One-shot commands: the game runs one whenever its counter changes ----
+     pub respawn_counter: u32,
++    pub finish_level_counter: u32,
+     pub complete_levels_counter: u32,
+     pub stars_counter: u32,
+     pub stars_value: u32,
++    pub flip_gravity_counter: u32,
++    pub launch_counter: u32,
++    pub launch_velocity: f32,
++    pub teleport_counter: u32,
++    pub teleport_percent: f32,
++    pub save_checkpoint_counter: u32,
++    pub load_checkpoint_counter: u32,
++    pub step_counter: u32,
++    pub step_amount: u32,
++    pub fullscreen_counter: u32,
++    pub select_all_counter: u32,
++    pub deselect_all_counter: u32,
+ }
+ 
+ impl Default for Tweaks {
+     fn default() -> Self {
+         Self {
+             god_mode: false,
++            infinite_jump: false,
++            infinite_orbs: false,
+             hold_jump: false,
++            freeze: false,
+             force_gamemode: 0,
++
++            noclip: false,
++            ignore_hazards: false,
++            ignore_portals: false,
++            ignore_pads_orbs: false,
++
+             override_gravity: false, gravity: 0.8,
+             override_jump_force: false, jump_force: 13.0,
+             override_speed: false, movement_speed: 6.0,
+@@ -63,15 +115,70 @@ impl Default for Tweaks {
+             override_ship_fall: false, ship_falling_speed: 0.5,
+             override_wave_speed: false, wave_speed: 1.1,
+             override_speedhack: false, speedhack: 1.0,
++
+             show_hitboxes: false,
++            show_overlay: false,
++            always_trail: false,
++            override_zoom: false, zoom: 1.5,
++            override_bg: false, bg_color: [0.0, 0.0, 0.2],
++            override_ground: false, ground_color: [0.0, 0.0, 0.3],
++            rainbow_bg: false,
++            override_player_color: false, player_color: [1.0, 1.0, 1.0],
++            rainbow_player: false,
++
++            override_fps: false, max_fps: 240.0,
++
++            mod_bits_set: false,
++            mod_bits: 0,
++
+             respawn_counter: 0,
++            finish_level_counter: 0,
+             complete_levels_counter: 0,
+             stars_counter: 0,
+             stars_value: 0,
++            flip_gravity_counter: 0,
++            launch_counter: 0,
++            launch_velocity: 20.0,
++            teleport_counter: 0,
++            teleport_percent: 50.0,
++            save_checkpoint_counter: 0,
++            load_checkpoint_counter: 0,
++            step_counter: 0,
++            step_amount: 1,
++            fullscreen_counter: 0,
++            select_all_counter: 0,
++            deselect_all_counter: 0,
+         }
+     }
+ }
+ 
++impl Tweaks {
++    /// Copies every one-shot counter (and its value) from `other`, so replacing
++    /// settings wholesale (reset, preset load) never accidentally fires a command.
++    fn keep_commands_from(mut self, other: &Tweaks) -> Self {
++        self.respawn_counter = other.respawn_counter;
++        self.finish_level_counter = other.finish_level_counter;
++        self.complete_levels_counter = other.complete_levels_counter;
++        self.stars_counter = other.stars_counter;
++        self.flip_gravity_counter = other.flip_gravity_counter;
++        self.launch_counter = other.launch_counter;
++        self.teleport_counter = other.teleport_counter;
++        self.save_checkpoint_counter = other.save_checkpoint_counter;
++        self.load_checkpoint_counter = other.load_checkpoint_counter;
++        self.step_counter = other.step_counter;
++        self.fullscreen_counter = other.fullscreen_counter;
++        self.select_all_counter = other.select_all_counter;
++        self.deselect_all_counter = other.deselect_all_counter;
++        self
++    }
++}
++
++#[derive(Clone, Default, Debug, Serialize, Deserialize)]
++pub struct ModInfo {
++    pub name: String,
++    pub enabled: bool,
++}
++
+ /// Things the game reports back for display.
+ #[derive(Clone, Default, Debug, Serialize, Deserialize)]
+ pub struct Telemetry {
+@@ -79,13 +186,40 @@ pub struct Telemetry {
+     pub world_offset: f32,
+     pub player_y: f32,
+     pub fps: i32,
++    pub gamemode: String,
++    pub velocity_y: f32,
++    pub gravity: f32,
++    pub move_speed: f32,
++    pub jump_force: f32,
++    pub tps: f32,
++    pub on_ground: bool,
++    pub stars: u32,
++    pub progress: f32,
++    pub attempts: u32,
++    pub objects: usize,
++    pub has_checkpoint: bool,
++    pub mods: Vec<ModInfo>,
++    pub lua_result: String,
+ }
+ 
++/// Messages from the menu to the game.
++#[derive(Clone, Debug, Serialize, Deserialize)]
++pub enum ToGame {
++    Tweaks(Tweaks),
++    Lua(String),
++}
++
++// ---------------------------------------------------------------------------
++// Game side
++// ---------------------------------------------------------------------------
++
+ /// Game side: owns the socket and the menu child process.
+ pub struct GameLink {
+     socket: Option<UdpSocket>,
+     child: Option<std::process::Child>,
+     pub tweaks: Tweaks,
++    /// Lua snippets typed into the menu's console, waiting to be run by the game
++    pub lua_queue: Vec<String>,
+     telemetry_timer: f32,
+ }
+ 
+@@ -106,21 +240,27 @@ impl GameLink {
+             None
+         };
+ 
+-        Self { socket, child, tweaks: Tweaks::default(), telemetry_timer: 0.0 }
++        Self {
++            socket,
++            child,
++            tweaks: Tweaks::default(),
++            lua_queue: Vec::new(),
++            telemetry_timer: 0.0,
++        }
+     }
+ 
+-    /// Call once per frame. Reads new tweaks and periodically sends telemetry.
++    /// Call once per frame. Reads new messages and periodically sends telemetry.
+     pub fn poll(&mut self, dt: f32, make_telemetry: impl FnOnce() -> Telemetry) {
+         let Some(socket) = &self.socket else { return };
+ 
+-        let mut buf = [0u8; 2048];
+-        for _ in 0..16 {
++        let mut buf = vec![0u8; BUF_SIZE];
++        for _ in 0..32 {
+             match socket.recv_from(&mut buf) {
+-                Ok((n, _)) => {
+-                    if let Ok(t) = serde_json::from_slice::<Tweaks>(&buf[..n]) {
+-                        self.tweaks = t;
+-                    }
+-                }
++                Ok((n, _)) => match serde_json::from_slice::<ToGame>(&buf[..n]) {
++                    Ok(ToGame::Tweaks(t)) => self.tweaks = t,
++                    Ok(ToGame::Lua(code)) => self.lua_queue.push(code),
++                    Err(_) => {}
++                },
+                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                 Err(_) => continue, // e.g. "connection refused" when the menu is closed
+             }
+@@ -153,6 +293,10 @@ struct ModMenuApp {
+     info: Telemetry,
+     started: Instant,
+     last_seen: Option<Instant>,
++    mods_initialised: bool,
++    always_on_top: bool,
++    lua_input: String,
++    preset_status: String,
+ }
+ 
+ /// Checkbox + slider + a number box. Click the number box to type an exact value
+@@ -179,11 +323,35 @@ fn tweak_row(
+     });
+ }
+ 
++fn color_row(ui: &mut egui::Ui, label: &str, on: &mut bool, color: &mut [f32; 3]) {
++    ui.horizontal(|ui| {
++        ui.checkbox(on, label);
++        ui.add_enabled_ui(*on, |ui| {
++            ui.color_edit_button_rgb(color);
++        });
++    });
++}
++
++fn bump(counter: &mut u32) {
++    *counter = counter.wrapping_add(1);
++}
++
+ impl eframe::App for ModMenuApp {
+     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+-        let mut buf = [0u8; 2048];
++        // ---- receive telemetry ----
++        let mut buf = vec![0u8; BUF_SIZE];
+         while let Ok((n, _)) = self.socket.recv_from(&mut buf) {
+             if let Ok(t) = serde_json::from_slice::<Telemetry>(&buf[..n]) {
++                if !self.mods_initialised && !t.mods.is_empty() {
++                    self.mods_initialised = true;
++                    let mut bits = 0u64;
++                    for (i, m) in t.mods.iter().enumerate().take(64) {
++                        if m.enabled {
++                            bits |= 1 << i;
++                        }
++                    }
++                    self.tweaks.mod_bits = bits;
++                }
+                 self.info = t;
+                 self.last_seen = Some(Instant::now());
+             }
+@@ -198,18 +366,42 @@ impl eframe::App for ModMenuApp {
+             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+         }
+ 
+-        let t = &mut self.tweaks;
++        // ---- header ----
++        let mut aot = self.always_on_top;
++        ui.horizontal(|ui| {
++            ui.heading("Geometry Rays Tweaks");
++            ui.checkbox(&mut aot, "Always on top");
++        });
++        if aot != self.always_on_top {
++            self.always_on_top = aot;
++            ui.ctx().send_viewport_cmd(egui::ViewportCommand::WindowLevel(if aot {
++                egui::WindowLevel::AlwaysOnTop
++            } else {
++                egui::WindowLevel::Normal
++            }));
++        }
++
++        let Self {
++            socket,
++            tweaks: t,
++            info,
++            lua_input,
++            preset_status,
++            ..
++        } = self;
+ 
+-        ui.heading("Geometry Rays Tweaks");
+         ui.label(format!(
+-            "State: {}  |  FPS: {}  |  X: {:.0}  |  Y: {:.0}",
+-            self.info.state, self.info.fps, self.info.world_offset, self.info.player_y
++            "{}  |  {}  |  {} FPS  |  {:.1}%  |  attempt {}",
++            info.state, info.gamemode, info.fps, info.progress, info.attempts
+         ));
+         ui.separator();
+ 
+         egui::ScrollArea::vertical().show(ui, |ui| {
++            // ------------------------------------------------------------ Player
+             egui::CollapsingHeader::new("Player").default_open(true).show(ui, |ui| {
+                 ui.checkbox(&mut t.god_mode, "God mode (can't die)");
++                ui.checkbox(&mut t.infinite_jump, "Infinite jump (jump in mid-air)");
++                ui.checkbox(&mut t.infinite_orbs, "Orb spam (orbs always ready)");
+                 ui.checkbox(&mut t.hold_jump, "Auto jump (holds jump for you)");
+ 
+                 let names = ["None", "Cube", "Ship", "Ball", "Wave"];
+@@ -221,16 +413,43 @@ impl eframe::App for ModMenuApp {
+                         }
+                     });
+ 
+-                if ui.button("Respawn / restart attempt").clicked() {
+-                    t.respawn_counter = t.respawn_counter.wrapping_add(1);
+-                }
++                ui.horizontal(|ui| {
++                    if ui.button("Respawn").clicked() { bump(&mut t.respawn_counter); }
++                    if ui.button("Flip gravity").clicked() { bump(&mut t.flip_gravity_counter); }
++                    if ui.button("Finish level").clicked() { bump(&mut t.finish_level_counter); }
++                });
++
++                ui.horizontal(|ui| {
++                    ui.label("Launch (up):");
++                    ui.add(egui::DragValue::new(&mut t.launch_velocity).speed(0.5).range(-100.0..=100.0));
++                    if ui.button("Launch").clicked() { bump(&mut t.launch_counter); }
++                });
+             });
+ 
+-            egui::CollapsingHeader::new("Speedhack").default_open(true).show(ui, |ui| {
++            // ------------------------------------------------------ Hitbox cheats
++            egui::CollapsingHeader::new("Hitbox cheats").default_open(true).show(ui, |ui| {
++                ui.checkbox(&mut t.noclip, "Noclip (pass through blocks and hazards)");
++                ui.checkbox(&mut t.ignore_hazards, "Ignore spikes / saws / kill orbs");
++                ui.checkbox(&mut t.ignore_portals, "Ignore portals");
++                ui.checkbox(&mut t.ignore_pads_orbs, "Ignore pads / orbs");
++            });
++
++            // ------------------------------------------------- Time (freeze/step)
++            egui::CollapsingHeader::new("Time").default_open(true).show(ui, |ui| {
++                ui.checkbox(&mut t.freeze, "Freeze game (pause physics)");
++                ui.horizontal(|ui| {
++                    ui.add_enabled_ui(t.freeze, |ui| {
++                        ui.label("Step");
++                        ui.add(egui::DragValue::new(&mut t.step_amount).speed(1.0).range(1..=2400));
++                        ui.label("tick(s)");
++                        if ui.button("Advance").clicked() { bump(&mut t.step_counter); }
++                    });
++                });
++                ui.small("The game simulates 240 ticks per second at 1x speed.");
+                 tweak_row(ui, "Speedhack (x)", &mut t.override_speedhack, &mut t.speedhack, 0.05..=4.0, 0.01..=10.0, 0.01);
+                 ui.horizontal(|ui| {
+                     ui.label("Presets:");
+-                    for (label, v) in [("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("4x", 4.0)] {
++                    for (label, v) in [("0.1x", 0.1), ("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("4x", 4.0)] {
+                         if ui.button(label).clicked() {
+                             t.speedhack = v;
+                             t.override_speedhack = true;
+@@ -239,6 +458,7 @@ impl eframe::App for ModMenuApp {
+                 });
+             });
+ 
++            // ------------------------------------------------------------ Physics
+             egui::CollapsingHeader::new("Physics").default_open(true).show(ui, |ui| {
+                 tweak_row(ui, "Gravity", &mut t.override_gravity, &mut t.gravity, -3.0..=3.0, -100.0..=100.0, 0.01);
+                 tweak_row(ui, "Jump force", &mut t.override_jump_force, &mut t.jump_force, 0.0..=40.0, -200.0..=200.0, 0.1);
+@@ -247,44 +467,167 @@ impl eframe::App for ModMenuApp {
+                 tweak_row(ui, "Ship fall speed", &mut t.override_ship_fall, &mut t.ship_falling_speed, 0.0..=3.0, -20.0..=20.0, 0.01);
+                 tweak_row(ui, "Wave speed", &mut t.override_wave_speed, &mut t.wave_speed, 0.0..=5.0, -20.0..=20.0, 0.01);
+ 
+-                if ui.button("Reset all physics + speedhack").clicked() {
++                if ui.button("Reset physics + speedhack").clicked() {
+                     let d = Tweaks::default();
+-                    // keep the one-shot counters so a reset doesn't trigger commands
+-                    *t = Tweaks {
+-                        god_mode: t.god_mode,
+-                        hold_jump: t.hold_jump,
+-                        force_gamemode: t.force_gamemode,
+-                        show_hitboxes: t.show_hitboxes,
+-                        respawn_counter: t.respawn_counter,
+-                        complete_levels_counter: t.complete_levels_counter,
+-                        stars_counter: t.stars_counter,
+-                        stars_value: t.stars_value,
+-                        ..d
+-                    };
++                    t.override_gravity = false;     t.gravity = d.gravity;
++                    t.override_jump_force = false;  t.jump_force = d.jump_force;
++                    t.override_speed = false;       t.movement_speed = d.movement_speed;
++                    t.override_ship_power = false;  t.ship_power = d.ship_power;
++                    t.override_ship_fall = false;   t.ship_falling_speed = d.ship_falling_speed;
++                    t.override_wave_speed = false;  t.wave_speed = d.wave_speed;
++                    t.override_speedhack = false;   t.speedhack = d.speedhack;
+                 }
+             });
+ 
++            // ------------------------------------------- Teleport + checkpoints
++            egui::CollapsingHeader::new("Teleport & checkpoints").default_open(true).show(ui, |ui| {
++                ui.horizontal(|ui| {
++                    ui.label("Go to");
++                    ui.add(egui::DragValue::new(&mut t.teleport_percent).speed(0.5).range(0.0..=100.0).suffix("%"));
++                    if ui.button("Teleport").clicked() { bump(&mut t.teleport_counter); }
++                });
++                ui.horizontal(|ui| {
++                    if ui.button("Save checkpoint").clicked() { bump(&mut t.save_checkpoint_counter); }
++                    if ui.button("Load checkpoint").clicked() { bump(&mut t.load_checkpoint_counter); }
++                    ui.label(if info.has_checkpoint { "(saved)" } else { "(none)" });
++                });
++                ui.small("In-game hotkeys: F5 = save checkpoint, F6 = load checkpoint.");
++            });
++
++            // ------------------------------------------------------------ Visuals
++            egui::CollapsingHeader::new("Visuals").default_open(true).show(ui, |ui| {
++                ui.checkbox(&mut t.show_hitboxes, "Show hitboxes");
++                ui.checkbox(&mut t.show_overlay, "Info overlay in game (FPS, progress, ...)");
++                ui.checkbox(&mut t.always_trail, "Always draw player trail");
++                tweak_row(ui, "Camera zoom", &mut t.override_zoom, &mut t.zoom, 0.5..=3.0, 0.2..=6.0, 0.01);
++                color_row(ui, "Background color", &mut t.override_bg, &mut t.bg_color);
++                color_row(ui, "Ground color", &mut t.override_ground, &mut t.ground_color);
++                ui.checkbox(&mut t.rainbow_bg, "Rainbow background + ground");
++                color_row(ui, "Player color", &mut t.override_player_color, &mut t.player_color);
++                ui.checkbox(&mut t.rainbow_player, "Rainbow player");
++            });
++
++            // ------------------------------------------------------------ Progress
+             egui::CollapsingHeader::new("Progress").default_open(true).show(ui, |ui| {
+                 ui.horizontal(|ui| {
+-                    ui.label("Stars:");
++                    ui.label(format!("Stars: {}   Set to:", info.stars));
+                     ui.add(egui::DragValue::new(&mut t.stars_value).speed(1.0).range(0..=1_000_000));
+-                    if ui.button("Set stars").clicked() {
+-                        t.stars_counter = t.stars_counter.wrapping_add(1);
+-                    }
++                    if ui.button("Set stars").clicked() { bump(&mut t.stars_counter); }
+                 });
+                 if ui.button("Mark all main levels complete").clicked() {
+-                    t.complete_levels_counter = t.complete_levels_counter.wrapping_add(1);
++                    bump(&mut t.complete_levels_counter);
+                 }
+                 ui.small("(progress is saved when you close the game)");
+             });
+ 
+-            egui::CollapsingHeader::new("Debug").show(ui, |ui| {
+-                ui.checkbox(&mut t.show_hitboxes, "Show hitboxes");
++            // -------------------------------------------------------------- Editor
++            egui::CollapsingHeader::new("Editor").show(ui, |ui| {
++                ui.horizontal(|ui| {
++                    if ui.button("Select all objects").clicked() { bump(&mut t.select_all_counter); }
++                    if ui.button("Deselect all").clicked() { bump(&mut t.deselect_all_counter); }
++                });
++                ui.small("Only works while you're in the level editor.");
++            });
++
++            // ---------------------------------------------------------------- Mods
++            egui::CollapsingHeader::new("Lua mods").default_open(true).show(ui, |ui| {
++                if info.mods.is_empty() {
++                    ui.label("No mods found in ./mods");
++                }
++                for (i, m) in info.mods.iter().enumerate().take(64) {
++                    let mut on = (t.mod_bits >> i) & 1 == 1;
++                    if ui.checkbox(&mut on, &m.name).changed() {
++                        if on {
++                            t.mod_bits |= 1 << i;
++                        } else {
++                            t.mod_bits &= !(1u64 << i);
++                        }
++                        t.mod_bits_set = true;
++                    }
++                }
++            });
++
++            // ---------------------------------------------------------- Lua console
++            egui::CollapsingHeader::new("Lua console").show(ui, |ui| {
++                ui.small("Runs in the game. Globals: velocity_y, gravity, jump_force, movement_speed, game_tps, ... (use :get() / :set(v))");
++                ui.add(
++                    egui::TextEdit::multiline(lua_input)
++                        .code_editor()
++                        .desired_rows(3)
++                        .desired_width(f32::INFINITY),
++                );
++                if ui.button("Run").clicked() && !lua_input.trim().is_empty() {
++                    if let Ok(json) = serde_json::to_vec(&ToGame::Lua(lua_input.clone())) {
++                        let _ = socket.send_to(&json, ("127.0.0.1", GAME_PORT));
++                    }
++                }
++                if !info.lua_result.is_empty() {
++                    ui.label(format!("Result: {}", info.lua_result));
++                }
++            });
++
++            // -------------------------------------------------------- Window / perf
++            egui::CollapsingHeader::new("Window & performance").show(ui, |ui| {
++                tweak_row(ui, "FPS cap", &mut t.override_fps, &mut t.max_fps, 15.0..=480.0, 10.0..=1000.0, 1.0);
++                if ui.button("Toggle fullscreen").clicked() { bump(&mut t.fullscreen_counter); }
++            });
++
++            // ---------------------------------------------------------- Live info
++            egui::CollapsingHeader::new("Live info").show(ui, |ui| {
++                ui.label(format!("World X: {:.1}   Player Y: {:.1}", info.world_offset, info.player_y));
++                ui.label(format!("Velocity Y: {:.2}   On ground: {}", info.velocity_y, info.on_ground));
++                ui.label(format!("Gravity: {:.2}   Jump force: {:.2}", info.gravity, info.jump_force));
++                ui.label(format!("Move speed: {:.2}   TPS: {:.1}", info.move_speed, info.tps));
++                ui.label(format!("Objects in level: {}", info.objects));
++            });
++
++            // ------------------------------------------------------------- Presets
++            egui::CollapsingHeader::new("Presets").show(ui, |ui| {
++                ui.horizontal(|ui| {
++                    if ui.button("Save preset").clicked() {
++                        *preset_status = match serde_json::to_string_pretty(&*t)
++                            .map_err(|e| e.to_string())
++                            .and_then(|json| std::fs::write(PRESET_FILE, json).map_err(|e| e.to_string()))
++                        {
++                            Ok(_) => format!("Saved to {PRESET_FILE}"),
++                            Err(e) => format!("Save failed: {e}"),
++                        };
++                    }
++                    if ui.button("Load preset").clicked() {
++                        *preset_status = match std::fs::read_to_string(PRESET_FILE)
++                            .map_err(|e| e.to_string())
++                            .and_then(|s| serde_json::from_str::<Tweaks>(&s).map_err(|e| e.to_string()))
++                        {
++                            Ok(loaded) => {
++                                let current = *t;
++                                let mut new = loaded.keep_commands_from(&current);
++                                new.mod_bits = current.mod_bits;
++                                new.mod_bits_set = current.mod_bits_set;
++                                *t = new;
++                                "Preset loaded".to_string()
++                            }
++                            Err(e) => format!("Load failed: {e}"),
++                        };
++                    }
++                    if ui.button("Reset EVERYTHING").clicked() {
++                        let current = *t;
++                        let mut new = Tweaks::default().keep_commands_from(&current);
++                        new.mod_bits = current.mod_bits;
++                        new.mod_bits_set = current.mod_bits_set;
++                        new.stars_value = current.stars_value;
++                        *t = new;
++                        *preset_status = "Everything reset".to_string();
++                    }
++                });
++                if !preset_status.is_empty() {
++                    ui.small(preset_status.as_str());
++                }
+             });
+         });
+ 
+-        if let Ok(json) = serde_json::to_vec(&self.tweaks) {
+-            let _ = self.socket.send_to(&json, ("127.0.0.1", GAME_PORT));
++        // send current tweaks to the game
++        if let Ok(json) = serde_json::to_vec(&ToGame::Tweaks(*t)) {
++            let _ = socket.send_to(&json, ("127.0.0.1", GAME_PORT));
+         }
+         ui.ctx().request_repaint_after(Duration::from_millis(50));
+     }
+@@ -304,7 +647,7 @@ pub fn run_menu() {
+     let options = eframe::NativeOptions {
+         viewport: egui::ViewportBuilder::default()
+             .with_title("Geometry Rays Tweaks")
+-            .with_inner_size([480.0, 640.0]),
++            .with_inner_size([520.0, 760.0]),
+         ..Default::default()
+     };
+ 
+@@ -318,6 +661,10 @@ pub fn run_menu() {
+                 info: Telemetry::default(),
+                 started: Instant::now(),
+                 last_seen: None,
++                mods_initialised: false,
++                always_on_top: false,
++                lua_input: String::new(),
++                preset_status: String::new(),
+             }))
+         }),
+     );
+diff --git a/src/main.rs b/src/main.rs
+index a690efe..79e8130 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -30,6 +30,46 @@ fn ordered_object_layers(objects: &[ObjectStruct]) -> Vec<i16> {
+     layers
+ }
+ 
++#[derive(Clone, Copy)]
++struct Checkpoint {
++    world_offset: f32,
++    player_y: f32,
++    cam_y: f32,
++    velocity_y: f32,
++    gravity: f32,
++    jump_force: f32,
++    movement_speed: f32,
++    rotation: f32,
++    gamemode: u8,
++}
++
++fn gamemode_to_u8(mode: &GameMode) -> u8 {
++    match mode {
++        GameMode::Cube => 1,
++        GameMode::Ship => 2,
++        GameMode::Ball => 3,
++        GameMode::Wave => 4,
++    }
++}
++
++fn u8_to_gamemode(n: u8) -> GameMode {
++    match n {
++        2 => GameMode::Ship,
++        3 => GameMode::Ball,
++        4 => GameMode::Wave,
++        _ => GameMode::Cube,
++    }
++}
++
++fn gamemode_name(mode: &GameMode) -> &'static str {
++    match mode {
++        GameMode::Cube => "Cube",
++        GameMode::Ship => "Ship",
++        GameMode::Ball => "Ball",
++        GameMode::Wave => "Wave",
++    }
++}
++
+ const PHYSICS_HZ: f32 = 240.0;
+ const MAX_FPS: f64 = 240.0;
+ 
+@@ -1009,6 +1049,7 @@ async fn game_main() {
+     println!("Loading mods...");
+     let mod_paths_kinda = std::fs::read_dir("./mods").unwrap();
+     let mut mods: Vec<Table> = vec![];
++    let mut mod_names: Vec<String> = vec![];
+ 
+     // Change this to false to disable the mod loader
+     let load_mods: bool = true;
+@@ -1017,7 +1058,11 @@ async fn game_main() {
+ 
+     // This loads all the mods
+     for path in mod_paths_kinda {
+-        let path_str = path.unwrap().path().to_str().unwrap().to_string();
++        let mod_path = path.unwrap().path();
++        mod_names.push(
++            mod_path.file_stem().and_then(|name| name.to_str()).unwrap_or("mod").to_string()
++        );
++        let path_str = mod_path.to_str().unwrap().to_string();
+ 
+         let mod_content: String = std::fs::read_to_string(path_str).unwrap();
+ 
+@@ -1059,6 +1104,12 @@ async fn game_main() {
+         }
+     }
+ 
++    // Remember which mods have had setup() run, so the menu can enable more later
++    let mut mod_setup_done: Vec<bool> = mods
++        .iter()
++        .map(|lua_mod| lua_mod.get::<bool>("enabled").unwrap_or(false) && load_mods)
++        .collect();
++
+     println!("Preparing main loop...");
+     play_audio_path("Resources/Music/menu-music.mp3", master_volume, true, &sink);
+     let mut fullscreen: bool = false;
+@@ -1102,6 +1153,33 @@ async fn game_main() {
+     let mut last_respawn_counter: u32 = 0;
+     let mut last_complete_counter: u32 = 0;
+     let mut last_stars_counter: u32 = 0;
++    let mut last_finish_counter: u32 = 0;
++    let mut last_flip_counter: u32 = 0;
++    let mut last_launch_counter: u32 = 0;
++    let mut last_teleport_counter: u32 = 0;
++    let mut last_save_cp_counter: u32 = 0;
++    let mut last_load_cp_counter: u32 = 0;
++    let mut last_step_counter: u32 = 0;
++    let mut last_fullscreen_counter: u32 = 0;
++    let mut last_select_all_counter: u32 = 0;
++    let mut last_deselect_all_counter: u32 = 0;
++    let mut step_pending: u32 = 0;
++    let mut checkpoint: Option<Checkpoint> = None;
++    let mut attempts: u32 = 1;
++    let mut lua_last_result: String = String::new();
++
++    // Runs when `cond` is true and the counter changed; always records the new counter
++    // so commands clicked in the wrong game state are dropped instead of firing later.
++    macro_rules! cmd {
++        ($cond:expr, $current:expr, $last:expr) => {
++            if $current != $last {
++                $last = $current;
++                $cond
++            } else {
++                false
++            }
++        };
++    }
+ 
+     loop {
+         // F11 toggles fullscreen, the game stays letterboxed to 16:9 either way
+@@ -1122,11 +1200,35 @@ async fn game_main() {
+         let delta_time: f32 = get_frame_time();
+         let mut render_alpha: f32 = 1.0;
+ 
+-        menu_link.poll(delta_time, || gdhacks::Telemetry {
+-            state: format!("{:?}", game_state.0.get()),
+-            world_offset,
+-            player_y: player.y,
+-            fps: get_fps(),
++        menu_link.poll(delta_time, || {
++            let max_x = obj_grid.iter().map(|object| object.x).max().unwrap_or(0) as f32;
++            gdhacks::Telemetry {
++                state: format!("{:?}", game_state.0.get()),
++                world_offset,
++                player_y: player.y,
++                fps: get_fps(),
++                gamemode: gamemode_name(&current_gamemode).to_string(),
++                velocity_y: velocity_y.0.get(),
++                gravity: gravity.0.get(),
++                move_speed: movement_speed.0.get(),
++                jump_force: jump_force.0.get(),
++                tps: game_tps.0.get(),
++                on_ground,
++                stars,
++                progress: if max_x > 0.0 { (world_offset / max_x * 100.0).clamp(0.0, 100.0) } else { 0.0 },
++                attempts,
++                objects: obj_grid.len(),
++                has_checkpoint: checkpoint.is_some(),
++                mods: mods
++                    .iter()
++                    .zip(mod_names.iter())
++                    .map(|(lua_mod, name)| gdhacks::ModInfo {
++                        name: name.clone(),
++                        enabled: lua_mod.get::<bool>("enabled").unwrap_or(false),
++                    })
++                    .collect(),
++                lua_result: lua_last_result.clone(),
++            }
+         });
+         let tweaks = menu_link.tweaks;
+ 
+@@ -1135,6 +1237,36 @@ async fn game_main() {
+             last_show_hitboxes = tweaks.show_hitboxes;
+         }
+         apply_tweaks(&tweaks);
++        set_gameplay_zoom(if tweaks.override_zoom { tweaks.zoom } else { GAMEPLAY_ZOOM });
++
++        let playing_now: bool = matches!(game_state.0.get(), GameState::Playing);
++        let in_editor_now: bool = matches!(game_state.0.get(), GameState::Editor);
++
++        // Lua console: snippets typed into the menu
++        for code in std::mem::take(&mut menu_link.lua_queue) {
++            let result = match lua.load(code.as_str()).eval::<mlua::Value>() {
++                Ok(value) => format!("ok: {:?}", value),
++                Err(error) => format!("error: {}", error),
++            };
++            lua_last_result = result.chars().take(300).collect();
++        }
++
++        // Enable / disable Lua mods from the menu
++        if tweaks.mod_bits_set {
++            for (index, lua_mod) in mods.iter().enumerate().take(64) {
++                let wanted: bool = (tweaks.mod_bits >> index) & 1 == 1;
++                let current: bool = lua_mod.get("enabled").unwrap_or(false);
++                if wanted != current {
++                    if wanted && !mod_setup_done[index] {
++                        if let Ok(setup_func) = lua_mod.get::<Function>("setup") {
++                            let _ = setup_func.call::<()>(());
++                        }
++                        mod_setup_done[index] = true;
++                    }
++                    let _ = lua_mod.set("enabled", wanted);
++                }
++            }
++        }
+ 
+         // One-shot commands from the menu (run whenever their counter changes)
+         if tweaks.stars_counter != last_stars_counter {
+@@ -1147,9 +1279,81 @@ async fn game_main() {
+                 level.completed = true;
+             }
+         }
+-        if !matches!(game_state.0.get(), GameState::Playing) {
+-            // Don't let a respawn click made outside a level fire when you enter one
++        if tweaks.fullscreen_counter != last_fullscreen_counter {
++            last_fullscreen_counter = tweaks.fullscreen_counter;
++            fullscreen = !fullscreen;
++            set_fullscreen(fullscreen);
++        }
++        if cmd!(in_editor_now, tweaks.select_all_counter, last_select_all_counter) {
++            for object in obj_grid.iter_mut() {
++                object.selected = true;
++            }
++        }
++        if cmd!(in_editor_now, tweaks.deselect_all_counter, last_deselect_all_counter) {
++            for object in obj_grid.iter_mut() {
++                object.selected = false;
++            }
++        }
++        if tweaks.step_counter != last_step_counter {
++            last_step_counter = tweaks.step_counter;
++            step_pending = step_pending.saturating_add(tweaks.step_amount);
++        }
++        if !playing_now {
++            // A respawn click made outside a level must not fire when you enter one
+             last_respawn_counter = tweaks.respawn_counter;
++            step_pending = 0;
++        }
++
++        if cmd!(playing_now, tweaks.finish_level_counter, last_finish_counter) {
++            game_state.0.set(GameState::LevelComplete);
++        }
++        if cmd!(playing_now, tweaks.flip_gravity_counter, last_flip_counter) {
++            gravity.0.set(-gravity.0.get());
++            jump_force.0.set(-jump_force.0.get());
++        }
++        if cmd!(playing_now, tweaks.launch_counter, last_launch_counter) {
++            velocity_y.0.set(-tweaks.launch_velocity);
++            on_ground = false;
++        }
++        if cmd!(playing_now, tweaks.teleport_counter, last_teleport_counter) {
++            let max_x = obj_grid.iter().map(|object| object.x).max().unwrap_or(0) as f32;
++            world_offset = (max_x * tweaks.teleport_percent / 100.0).max(0.0);
++            player_trail.clear();
++            prev_snapshot = PlayerSnapshot::new(world_offset, player.y, player_cam_y, rotation, bg_offset);
++        }
++        let save_checkpoint_requested = cmd!(playing_now, tweaks.save_checkpoint_counter, last_save_cp_counter)
++            || (playing_now && is_key_pressed(KeyCode::F5));
++        let load_checkpoint_requested = cmd!(playing_now, tweaks.load_checkpoint_counter, last_load_cp_counter)
++            || (playing_now && is_key_pressed(KeyCode::F6));
++        if save_checkpoint_requested {
++            checkpoint = Some(Checkpoint {
++                world_offset,
++                player_y: player.y,
++                cam_y: player_cam_y,
++                velocity_y: velocity_y.0.get(),
++                gravity: gravity.0.get(),
++                jump_force: jump_force.0.get(),
++                movement_speed: movement_speed.0.get(),
++                rotation,
++                gamemode: gamemode_to_u8(&current_gamemode),
++            });
++        }
++        if load_checkpoint_requested {
++            if let Some(cp) = checkpoint {
++                world_offset = cp.world_offset;
++                player.y = cp.player_y;
++                player_cam_y = cp.cam_y;
++                velocity_y.0.set(cp.velocity_y);
++                gravity.0.set(cp.gravity);
++                jump_force.0.set(cp.jump_force);
++                movement_speed.0.set(cp.movement_speed);
++                rotation = cp.rotation;
++                current_gamemode = u8_to_gamemode(cp.gamemode);
++                on_ground = false;
++                kill_player = false;
++                player_trail.clear();
++                prev_snapshot = PlayerSnapshot::new(world_offset, player.y, player_cam_y, rotation, bg_offset);
++            }
+         }
+ 
+         let mouse_x = game_mouse_position().0 as i32;
+@@ -1263,6 +1467,7 @@ async fn game_main() {
+             GameState::Playing => {
+                 if !was_playing {
+                     // Just entered the level, start from a clean slate
++                    attempts = 1;
+                     playing_start_colors = (cc_1001, cc_1002);
+                     tick_accumulator = 0.0;
+                     mod_tick_progress = 0.0;
+@@ -1305,6 +1510,15 @@ async fn game_main() {
+                     && matches!(game_state.0.get(), GameState::Playing) {
+                         tick_accumulator -= tick_dt;
+ 
++                        // Freeze: skip physics, except for ticks requested with "Advance"
++                        if tweaks.freeze {
++                            if step_pending > 0 {
++                                step_pending -= 1;
++                            } else {
++                                continue;
++                            }
++                        }
++
+                         let jump_pressed: bool = std::mem::take(&mut jump_press_pending);
+                         let jump_released: bool = std::mem::take(&mut jump_release_pending);
+                         let jump_held: bool = jump_pressed
+@@ -1341,6 +1555,13 @@ async fn game_main() {
+                         small_player.y = centered_player.y + 10.0;
+                         small_player.w = 20.0;
+                         small_player.h = 20.0;
++                        if tweaks.infinite_jump {
++                            on_ground = true;
++                        }
++                        if tweaks.infinite_orbs {
++                            on_orb = true;
++                        }
++
+                         let accel: f32 = match current_gamemode {
+                             GameMode::Cube => {
+                                 playing::physics::cube::physics_handle(
+@@ -1445,7 +1666,13 @@ async fn game_main() {
+                             online_level_diff,
+                             online_level_rated,
+                             if level_id_textbox.input == "" { 0 } else { level_id_textbox.input.parse().unwrap() },
+-                            jump_held
++                            jump_held,
++                            playing::hitboxes::HitboxCheats {
++                                noclip: tweaks.noclip,
++                                ignore_hazards: tweaks.ignore_hazards,
++                                ignore_portals: tweaks.ignore_portals,
++                                ignore_pads_orbs: tweaks.ignore_pads_orbs,
++                            }
+                         );
+ 
+                         if tweaks.god_mode {
+@@ -1458,6 +1685,7 @@ async fn game_main() {
+ 
+                         let mut respawned: bool = false;
+                         if kill_player {
++                            attempts += 1;
+                             player.y = game_height() / 1.15;
+                             world_offset = 0.0;
+                             current_gamemode = GameMode::Cube;
+@@ -1481,7 +1709,10 @@ async fn game_main() {
+                             on_pad = false;
+                         }
+ 
+-                        if level_mode == 2 || current_gamemode == GameMode::Wave {
++                        if level_mode == 2 || current_gamemode == GameMode::Wave || tweaks.always_trail {
++                            if player_trail.len() > 8000 {
++                                player_trail.drain(0..2000);
++                            }
+                             player_trail.push(vec2(
+                                 player.x + world_offset,
+                                 player.y - player_cam_y
+@@ -2912,12 +3143,35 @@ async fn game_main() {
+                     h: 20.0
+                 };
+ 
++                let time_now: f32 = get_time() as f32;
++                let bg_tint: Color = if tweaks.rainbow_bg {
++                    macroquad::color::hsl_to_rgb((time_now * 0.1) % 1.0, 0.7, 0.35)
++                } else if tweaks.override_bg {
++                    Color::new(tweaks.bg_color[0], tweaks.bg_color[1], tweaks.bg_color[2], 1.0)
++                } else {
++                    cc_1001
++                };
++                let ground_tint: Color = if tweaks.rainbow_bg {
++                    macroquad::color::hsl_to_rgb((time_now * 0.1 + 0.5) % 1.0, 0.7, 0.4)
++                } else if tweaks.override_ground {
++                    Color::new(tweaks.ground_color[0], tweaks.ground_color[1], tweaks.ground_color[2], 1.0)
++                } else {
++                    cc_1002
++                };
++                let player_tint: Color = if tweaks.rainbow_player {
++                    macroquad::color::hsl_to_rgb((time_now * 0.5) % 1.0, 1.0, 0.6)
++                } else if tweaks.override_player_color {
++                    Color::new(tweaks.player_color[0], tweaks.player_color[1], tweaks.player_color[2], 1.0)
++                } else {
++                    WHITE
++                };
++
+                 for i in -1..2 {
+                     draw_texture_ex(
+                         &default_bg,
+                         (i * 1920) as f32 - (draw_bg_offset % 1920.0),
+                         0.0,
+-                        cc_1001,
++                        bg_tint,
+                         DrawTextureParams {
+                             dest_size: None,
+                             source: None,
+@@ -2969,7 +3223,7 @@ async fn game_main() {
+                             &cube_texture,
+                             player.x - 20.0,
+                             draw_player_y - 20.0,
+-                            WHITE,
++                            player_tint,
+                             DrawTextureParams {
+                                 dest_size: Some(vec2(40.0, 40.0)),
+                                 source: None,
+@@ -2986,7 +3240,7 @@ async fn game_main() {
+                             &ship_texture,
+                             player.x - 25.0,
+                             draw_player_y - 25.0,
+-                            WHITE,
++                            player_tint,
+                             DrawTextureParams {
+                                 dest_size: Some(vec2(50.0, 50.0)),
+                                 source: None,
+@@ -3003,7 +3257,7 @@ async fn game_main() {
+                             &ball_texture,
+                             player.x - 20.0,
+                             draw_player_y - 20.0,
+-                            WHITE,
++                            player_tint,
+                             DrawTextureParams {
+                                 dest_size: Some(vec2(40.0, 40.0)),
+                                 source: None,
+@@ -3020,7 +3274,7 @@ async fn game_main() {
+                             &wave_texture,
+                             player.x - 20.0,
+                             draw_player_y - 20.0,
+-                            WHITE,
++                            player_tint,
+                             DrawTextureParams {
+                                 dest_size: Some(vec2(40.0, 40.0)),
+                                 source: None,
+@@ -3041,7 +3295,7 @@ async fn game_main() {
+                         &grnd_texture,
+                         i as f32 * 155.0 - (draw_world_offset % 155.0),
+                         game_height() / 1.15 + draw_cam_y,
+-                        cc_1002,
++                        ground_tint,
+                         DrawTextureParams {
+                             dest_size: Some(vec2(
+                                 160.0,
+@@ -3056,7 +3310,7 @@ async fn game_main() {
+                     );
+                 }
+ 
+-                if level_mode == 2 || current_gamemode == GameMode::Wave {
++                if level_mode == 2 || current_gamemode == GameMode::Wave || tweaks.always_trail {
+                     for point in &player_trail {
+                         if point.x - draw_world_offset > -10.0 {
+                             draw_circle(
+@@ -3865,6 +4119,25 @@ async fn game_main() {
+             }
+         }
+ 
++        // Info overlay from the tweaks menu
++        if tweaks.show_overlay && playing_now {
++            set_camera(&game_camera());
++            let max_x = obj_grid.iter().map(|object| object.x).max().unwrap_or(0) as f32;
++            let progress = if max_x > 0.0 { (world_offset / max_x * 100.0).clamp(0.0, 100.0) } else { 0.0 };
++            let lines = [
++                format!("FPS: {}", get_fps()),
++                format!("Progress: {:.1}%", progress),
++                format!("Attempt: {}", attempts),
++                format!("Mode: {}", gamemode_name(&current_gamemode)),
++                format!("X: {:.0}   Y: {:.0}", world_offset, player.y),
++                format!("Speed: {:.2}   TPS: {:.0}", movement_speed.0.get(), game_tps.0.get()),
++            ];
++            for (index, line) in lines.iter().enumerate() {
++                draw_text_pro(line, 20.0, 30.0 + index as f32 * 24.0, 18, WHITE, &font);
++            }
++            set_camera(&gameplay_camera());
++        }
++
+         // Runs the draw function of every mod
+         for lua_mod in mods.clone() {
+             let active: bool = lua_mod.get("enabled").unwrap();
+@@ -3876,7 +4149,12 @@ async fn game_main() {
+             }
+         }
+ 
+-        next_frame_time += 1.0 / MAX_FPS;
++        let frame_cap: f64 = if tweaks.override_fps {
++            (tweaks.max_fps as f64).clamp(10.0, 1000.0)
++        } else {
++            MAX_FPS
++        };
++        next_frame_time += 1.0 / frame_cap;
+         let now: f64 = frame_clock.elapsed().as_secs_f64();
+         if now < next_frame_time {
+             if next_frame_time - now > 0.001 {
+@@ -3885,7 +4163,7 @@ async fn game_main() {
+             while frame_clock.elapsed().as_secs_f64() < next_frame_time {
+                 std::hint::spin_loop();
+             }
+-        } else if now - next_frame_time > 1.0 / MAX_FPS {
++        } else if now - next_frame_time > 1.0 / frame_cap {
+             next_frame_time = now;
+         }
+ 
